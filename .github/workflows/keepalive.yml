@@ -1,0 +1,90 @@
+# One write a day, so the Supabase free tier does not pause the school's project.
+#
+# WHY IT EXISTS  A free-tier project with too little database activity for about a week is paused, and a
+# paused project answers nothing: the app can only say "เชื่อมต่อเซิร์ฟเวอร์ไม่ได้", and someone with
+# dashboard access has to restore it by hand. During term that never happens, because teachers use the app
+# every week. A term break is longer than a week, which is exactly when nobody is watching. This job is the
+# heartbeat that carries the project across the break.
+#
+# A FAILED RUN IS THE ALARM, like the backup job's. If this turns red, the project is paused, the keys have
+# changed, or Supabase is down - open the dashboard and look. Do not make the job tolerate a bad answer.
+#
+# WHERE IT RUNS  In the public SITE repository, beside pages.yml, on the two secrets Pages already holds. It
+# needs nothing else from the repository: no checkout, no database password, no service key.
+#
+# WHAT IT SENDS  Two requests to the project's own public API with the publishable anon key, which is already
+# served to every browser that loads the app (config.js):
+#   1. GET /auth/v1/health must answer 200. This proves the key is valid; a wrong or rotated key gets 401.
+#   2. POST /rest/v1/rpc/keepalive_ping must answer 200. That function (the end of
+#      db/deploy/004_functions_write.sql) stamps one timestamp row - a real write, so it is real database
+#      activity - and touches no school data. It is the only write anon may cause on purpose; anon still
+#      holds no grant on any table, and the grant that lets it call this is in 005_policies.sql.
+# Anything else, including a timeout, is a failure. To see that it is working from the database side:
+#   select last_ping, pings from public.keepalive;
+#
+# WHAT IT IS NOT  It is not a backup and it is not a substitute for one (.github/workflows/backup.yml,
+# docs/INSTALL.md step A7). It also cannot stop GitHub from disabling a schedule: GitHub switches off
+# scheduled workflows in a repository with no commits for 60 days, and then this job stops silently. The long
+# break (about March to mid-May) comes close to that, so push any small commit just before it starts, and
+# check the Actions tab when term starts again - pushing any commit also re-enables it.
+name: Keep the project awake
+
+on:
+  schedule:
+    - cron: '23 2 * * *' # daily 02:23 UTC (09:23 in Bangkok)
+  workflow_dispatch:
+
+permissions: {} # it needs nothing from the repository: no checkout, no commit
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the project whether it is awake
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -u
+          if [ -z "${URL:-}" ]; then echo "::error::repository secret SUPABASE_URL is not set"; exit 1; fi
+          if [ -z "${KEY:-}" ]; then echo "::error::repository secret SUPABASE_ANON_KEY is not set"; exit 1; fi
+          base="${URL%/}"
+
+          # curl prints 000 itself when it never got an answer, and says why on stderr; `|| true` only keeps
+          # that non-zero exit from ending the step before both requests have been made.
+          auth=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+                   -H "apikey: $KEY" \
+                   "$base/auth/v1/health" || true)
+          rest=$(curl -sS -o ping.json -w '%{http_code}' --max-time 20 \
+                   -X POST \
+                   -H "apikey: $KEY" \
+                   -H "Content-Type: application/json" \
+                   -d '{}' \
+                   "$base/rest/v1/rpc/keepalive_ping" || true)
+
+          echo "auth/v1/health -> $auth"
+          echo "rest/v1/rpc/keepalive_ping -> $rest"
+
+          fail=0
+          case "$auth" in
+            200) ;;
+            401|403) echo "::error::the auth API answered $auth - the anon key in SUPABASE_ANON_KEY is wrong or was rotated"; fail=1 ;;
+            *) echo "::error::the auth API answered $auth, not 200"; fail=1 ;;
+          esac
+          case "$rest" in
+            200) echo "last ping stored in the database: $(cat ping.json)" ;;
+            404) echo "::error::keepalive_ping() was not found - apply db/deploy/004_functions_write.sql, then 005_policies.sql"; fail=1 ;;
+            401|403) echo "::error::anon may not call keepalive_ping() - re-apply db/deploy/005_policies.sql (recreating 004 drops its grant)"; fail=1 ;;
+            *) echo "::error::PostgREST answered $rest; the database did not respond normally"; [ -s ping.json ] && cat ping.json; fail=1 ;;
+          esac
+
+          if [ "$fail" = "1" ]; then
+            echo "::error::The project looks paused or unreachable, or is set up wrongly (see above). Open the Supabase dashboard and check it (docs/INSTALL.md step A7)."
+            exit 1
+          fi
+          echo "the project is awake"

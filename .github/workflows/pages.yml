@@ -1,0 +1,90 @@
+# Deploys the static front-end to GitHub Pages on every push to main. There is no build step.
+#
+# config.js is WRITTEN HERE, not committed. It is gitignored on purpose: it holds this deployment's project
+# URL and anon key, and keeping it out of the repository means the same code can point at a different
+# Supabase project (a test project, a replacement after a rebuild) by changing two repository secrets
+# instead of editing a tracked file. The values are public once deployed (every browser downloads them), and
+# that is safe only because row level security refuses an unauthenticated caller. The service_role key must
+# never be used here.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   SUPABASE_URL, SUPABASE_ANON_KEY
+#
+# The school's own name is NOT one of them: the sign-in dialog asks the project for it through
+# f_public_brand(), so it is set once in ตั้งค่า and never here.
+#
+# One-time repository setting: Settings > Pages > Source = "GitHub Actions".
+#
+# WHERE THIS RUNS  In the public SITE repository, whose root holds index.html, assets/ and these workflows and
+# nothing else. It is a copy of the front-end, pushed from waste_bank_web; the project repository it is copied
+# from - db/, tests/, docs/, backup/ - is never published, because free Pages requires a public repository and
+# backup/ would hold CSV copies of the school's records. docs/INSTALL.md steps A5 and A10 set up the other two repositories.
+#
+# Only what the browser needs is published: index.html, assets/, and the config.js written below.
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push supersedes a queued one but never cancels one in progress.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+# TWO JOBS, NOT ONE, and that is the whole point of the `needs:` below. deploy-pages looks the artifact up
+# through the Actions artifact API, which does not always list an artifact that was uploaded a moment ago in
+# the same job: the deploy step then fails with `No artifacts named "github-pages" were found for this
+# workflow run`, having first printed `Fetching artifact metadata failed`, and it reads like a GitHub outage
+# rather than a race. A job boundary makes the upload finish before the lookup starts. Do not merge these
+# two jobs back together.
+#
+# A FAILED RUN IS NOT RE-RUN, IT IS REPLACED. "Re-run all jobs" uploads a second artifact under the same
+# name, and the lookup then fails the other way - two artifacts named github-pages. Push a commit, or start
+# a fresh run from Actions > Run workflow, instead.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Write config.js from secrets
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          for v in SUPABASE_URL SUPABASE_ANON_KEY; do
+            if [ -z "${!v}" ]; then echo "::error::repository secret $v is not set"; exit 1; fi
+          done
+          # JSON.stringify gives a correctly escaped JavaScript string literal (Thai text, quotes).
+          node -e '
+            const q = (k) => "export const " + k + " = " + JSON.stringify(process.env[k]) + ";\n";
+            process.stdout.write(["SUPABASE_URL", "SUPABASE_ANON_KEY"].map(q).join(""));
+          ' > config.js
+
+      - name: Stage the files the browser needs
+        run: |
+          mkdir _site
+          cp -r index.html assets config.js _site/
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
